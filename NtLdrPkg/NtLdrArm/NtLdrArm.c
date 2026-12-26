@@ -130,66 +130,38 @@ STATIC VOID *SmbiosHeader (VOID)
   Print (L"  SMBIOS: %u bytes at 0x%08x\n", N->TableLength, N->TableAddress);
   return N;
 }
-/* ---- the board: what the firmware's device tree says ("compatible" of its root, the most exact name first) ---- */
-STATIC CHAR8 gBoard[256] = "";                       /* all the names, each with its 0; none: a firmware without a device tree */
+/* ---- the board: manufacturer and product of SMBIOS, written like a device tree's "compatible": "Microsoft", "Surface RT" are "microsoft,surface-rt" ---- */
+STATIC CHAR8 gBoard[256] = "";                       /* none: the firmware does not say */
 STATIC UINTN gBoardSize = 0;
-STATIC UINT32 FdtWord (CONST UINT8 *P) { return (UINT32)P[0] << 24 | P[1] << 16 | P[2] << 8 | P[3]; }
+STATIC CONST CHAR8 *SmbiosString (CONST SMBIOS_STRUCTURE *T, UINT8 Number)
+{
+  CONST CHAR8 *S = (CONST CHAR8 *)T + T->Length;
+  while (Number > 1 && *S != 0) { S += AsciiStrLen (S) + 1; Number--; }
+  return Number == 0 ? "" : S;
+}
 STATIC VOID FindBoard (VOID)
 {
-  STATIC EFI_GUID Guid = { 0xb1b621d5, 0xf19c, 0x41a5, { 0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0 } };
-  UINT8 *T;
-  if (EFI_ERROR (EfiGetSystemConfigurationTable (&Guid, (VOID **)&T)) || FdtWord (T) != 0xD00DFEED) return;
-  UINT8 *End = T + FdtWord (T + 4), *P = T + FdtWord (T + 8); CONST CHAR8 *Names = (CHAR8 *)T + FdtWord (T + 12);
-  for (UINTN Depth = 0; P + 12 <= End; ) {
-    UINT32 Token = FdtWord (P); P += 4;
-    if (Token == 4) continue;                         /* nothing */
-    if (Token == 1 && Depth++ == 0) { P += (AsciiStrLen ((CHAR8 *)P) + 4) & ~(UINTN)3; continue; }
-    if (Token != 3) return;                           /* the properties of the root come before its first child */
-    UINT32 Size = FdtWord (P);
-    if (AsciiStrCmp (Names + FdtWord (P + 4), "compatible") == 0) {
-      if (Size == 0 || Size > sizeof gBoard || P[8 + Size - 1] != 0) return;
-      CopyMem (gBoard, P + 8, gBoardSize = Size);
-      Print (L"board: %a\n", gBoard);
+  SMBIOS_TABLE_ENTRY_POINT *E; SMBIOS_TABLE_3_0_ENTRY_POINT *E3; CONST UINT8 *P, *End;
+  if (!EFI_ERROR (EfiGetSystemConfigurationTable (&gEfiSmbios3TableGuid, (VOID **)&E3)) && E3->TableAddress < BASE_4GB) { P = (CONST UINT8 *)(UINTN)E3->TableAddress; End = P + E3->TableMaximumSize; }
+  else if (!EFI_ERROR (EfiGetSystemConfigurationTable (&gEfiSmbiosTableGuid, (VOID **)&E))) { P = (CONST UINT8 *)(UINTN)E->TableAddress; End = P + E->TableLength; }
+  else return;
+  while (P + sizeof (SMBIOS_STRUCTURE) < End) {
+    CONST SMBIOS_STRUCTURE *T = (CONST SMBIOS_STRUCTURE *)P;
+    if (T->Type == SMBIOS_TYPE_END_OF_TABLE || T->Length < sizeof *T) return;
+    if (T->Type == SMBIOS_TYPE_SYSTEM_INFORMATION) {
+      CONST CHAR8 *Maker = SmbiosString (T, ((CONST SMBIOS_TABLE_TYPE1 *)T)->Manufacturer), *Product = SmbiosString (T, ((CONST SMBIOS_TABLE_TYPE1 *)T)->ProductName);
+      UINTN i, N = AsciiStrLen (Maker);
+      if (N == 0 || *Product == 0) return;
+      for (i = 0; i < N && AsciiCharToUpper (Maker[i]) == AsciiCharToUpper (Product[i]); i++) ;
+      if (i == N && Product[N] == ' ') Product += N + 1;            /* the product's name begins with the maker's */
+      gBoardSize = AsciiSPrint (gBoard, sizeof gBoard, "%a,%a", Maker, Product) + 1;
+      for (i = 0; gBoard[i] != 0; i++) gBoard[i] = gBoard[i] == ' ' ? '-' : gBoard[i] >= 'A' && gBoard[i] <= 'Z' ? gBoard[i] + 32 : gBoard[i];
+      Print (L"board: %a (SMBIOS)\n", gBoard);
       return;
     }
-    P += 8 + ((Size + 3) & ~3u);
+    for (P += T->Length; P + 1 < End && (P[0] != 0 || P[1] != 0); P++) ;
+    P += 2;
   }
-}
-/* ---- ACPI tables of a board whose firmware has none: \\ACPI\\<name of the board>.aml on the boot volume, one table after the other (FADT, MADT, DSDT, ...).
-   The pointers between them are made here ---- */
-STATIC VOID *BoardAcpiTables (VOID)
-{
-  UINT8 *File = NULL; UINTN Size = 0, i, Used = 0; EFI_PHYSICAL_ADDRESS Pa; CHAR16 Path[96];
-  for (i = 0; i < gBoardSize && File == NULL; i += AsciiStrLen (gBoard + i) + 1) {
-    UnicodeSPrint (Path, sizeof Path, L"\\ACPI\\%a.aml", gBoard + i);
-    if (EFI_ERROR (ReadFile (Path, (VOID **)&File, &Size))) File = NULL;
-  }
-  if (File == NULL || Size > SIZE_64KB || EFI_ERROR (gBS->AllocatePages (AllocateAnyPages, EfiACPIReclaimMemory, EFI_SIZE_TO_PAGES (Size + SIZE_4KB), &Pa)) || Pa >= BASE_4GB) return NULL;
-  UINT8 *M = (UINT8 *)(UINTN)Pa; SetMem (M, Size + SIZE_4KB, 0);
-  EFI_ACPI_DESCRIPTION_HEADER *X = (EFI_ACPI_DESCRIPTION_HEADER *)(M + 64), *Fadt = NULL, *Dsdt = NULL;     /* RSDP, XSDT, then the tables */
-  UINT64 *Entry = (UINT64 *)(X + 1); UINTN Count = 0;
-  Used = 512;
-  for (i = 0; i + sizeof *X <= Size && Count < 32; ) {
-    EFI_ACPI_DESCRIPTION_HEADER *H = (EFI_ACPI_DESCRIPTION_HEADER *)(M + Used); UINT32 Length;
-    CopyMem (&Length, File + i + 4, 4);
-    if (Length < sizeof *X || Length > Size - i || Used + Length > Size + SIZE_4KB) { Print (L"  %s: not a list of tables\n", Path); return NULL; }
-    CopyMem (H, File + i, Length); i += Length; Used = (Used + Length + 15) & ~(UINTN)15;
-    if (H->Signature == EFI_ACPI_6_0_DIFFERENTIATED_SYSTEM_DESCRIPTION_TABLE_SIGNATURE) { Dsdt = H; continue; }
-    if (H->Signature == EFI_ACPI_6_0_FIXED_ACPI_DESCRIPTION_TABLE_SIGNATURE) Fadt = H;
-    WriteUnaligned64 (Entry + Count++, (UINTN)H);
-  }
-  if (Fadt == NULL || Dsdt == NULL || Fadt->Length < sizeof (EFI_ACPI_6_0_FIXED_ACPI_DESCRIPTION_TABLE)) { Print (L"  %s: no FADT or DSDT\n", Path); return NULL; }
-  ((EFI_ACPI_6_0_FIXED_ACPI_DESCRIPTION_TABLE *)Fadt)->Dsdt = (UINT32)(UINTN)Dsdt;
-  WriteUnaligned64 ((UINT64 *)&((EFI_ACPI_6_0_FIXED_ACPI_DESCRIPTION_TABLE *)Fadt)->XDsdt, (UINTN)Dsdt);
-  Fadt->Checksum = 0; Fadt->Checksum = CalculateCheckSum8 ((UINT8 *)Fadt, Fadt->Length);
-  X->Signature = EFI_ACPI_6_0_EXTENDED_SYSTEM_DESCRIPTION_TABLE_SIGNATURE; X->Length = (UINT32)(sizeof *X + Count * 8); X->Revision = 1;
-  CopyMem (X->OemId, Fadt->OemId, 6); X->OemTableId = Fadt->OemTableId; X->Checksum = CalculateCheckSum8 ((UINT8 *)X, X->Length);
-  EFI_ACPI_6_0_ROOT_SYSTEM_DESCRIPTION_POINTER *Rsdp = (VOID *)M;
-  Rsdp->Signature = EFI_ACPI_6_0_ROOT_SYSTEM_DESCRIPTION_POINTER_SIGNATURE; Rsdp->Revision = 2; Rsdp->Length = sizeof *Rsdp; Rsdp->XsdtAddress = (UINTN)X;
-  CopyMem (Rsdp->OemId, Fadt->OemId, 6);
-  Rsdp->Checksum = CalculateCheckSum8 ((UINT8 *)Rsdp, 20); Rsdp->ExtendedChecksum = CalculateCheckSum8 ((UINT8 *)Rsdp, sizeof *Rsdp);
-  Print (L"  ACPI: %s\n", Path);
-  return Rsdp;
 }
 /* ---- ACPI tables of QEMU's virt machine: its 32-bit firmware does not install them, so take them from fw_cfg the way
    edk2's QemuFwCfgAcpiPlatformDxe does (etc/table-loader is a small script: allocate, add pointer, add checksum) ---- */
@@ -642,8 +614,8 @@ STATIC BOOLEAN IsSurfaceRt (VOID) { return AsciiStrCmp (gBoard, "microsoft,surfa
 STATIC BOOLEAN IsVirt (VOID) { return !IsQsd8250 () && !IsExynos5420 () && !IsSurfaceRt (); }
 
 #define L1_SECT_ALIAS ((1u<<12)|(3u<<10)|(1u<<3)|(1u<<2)|2u)
-/* The window of a machine with high RAM only, in the firmware's page table: nothing of a Tegra 3 is at these addresses, nor of QEMU's virt with
- * the PCI window left alone (HIGHRAM below). Domain and security bit are those the firmware uses for the RAM itself. */
+/* The window of a machine with high RAM only, in the firmware's page table: nothing of a Tegra 3 is at these addresses.
+ * Domain and security bit are those the firmware uses for the RAM itself. */
 STATIC EFI_STATUS MapWindow (VOID)
 {
   UINT32 Ttbcr, Ttbr, Pat, *L1;
@@ -840,7 +812,7 @@ STATIC EFI_STATUS BuildMemory (LE *Head, NT_MDL *Pool, UINTN PoolMax, UINTN *Map
   LeInit (Head);
   for (D = Map; (UINT8 *)D < (UINT8 *)Map + Got; D = (VOID *)((UINT8 *)D + Ds)) {
     UINT32 T = MapType (D->Type), B = (UINT32)(D->PhysicalStart >> 12), E = B + (UINT32)D->NumberOfPages;
-    if (gBias && D->PhysicalStart < HIGH_RAM) continue;        /* HIGHRAM test: not there */
+    if (gBias && D->PhysicalStart < HIGH_RAM) continue;        /* the kernel does not see it */
     UINT32 F = MIN (MAX (gFbPage, B), E), L = MIN (MAX (gFbEnd, F), E);      /* the part of it that is the screen's */
     if (!AddMemory (Head, Pool, PoolMax, &n, T, B, F) || !AddMemory (Head, Pool, PoolMax, &n, LoaderFirmwarePermanent, F, L) ||
         !AddMemory (Head, Pool, PoolMax, &n, T, L, E)) return EFI_BUFFER_TOO_SMALL;
@@ -928,16 +900,15 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
 
   FindBoard ();
   UINT32 At;
-  { EFI_FILE_PROTOCOL *F;                                    /* \\HIGHRAM, \\RAMDISK on the boot volume: do in QEMU (2 GB of RAM) what a Surface RT needs */
-    if (IsSurfaceRt () || !EFI_ERROR (gRoot->Open (gRoot, &F, L"\\HIGHRAM", EFI_FILE_MODE_READ, 0))) {
-      EFI_STATUS Ws = MapWindow (); if (EFI_ERROR (Ws)) return Ws;
-      Print (L"RAM at 0x%08x is seen at 0x%08x\n", HIGH_RAM, HIGH_VA);
-    }
-    At = RamDiskAddress (Li);
-    if (At != 0 || IsSurfaceRt () || !EFI_ERROR (gRoot->Open (gRoot, &F, L"\\RAMDISK", EFI_FILE_MODE_READ, 0))) {
-      EFI_STATUS Rs = At != 0 ? UseRamDisk (At) : LoadRamDisk (Li->DeviceHandle);
-      if (EFI_ERROR (Rs)) { Print (L"RAM disk: %r\n", Rs); if (IsSurfaceRt ()) { gBS->Stall (10000000); return Rs; } }
-    } }
+  if (IsSurfaceRt ()) {
+    EFI_STATUS Ws = MapWindow (); if (EFI_ERROR (Ws)) return Ws;
+    Print (L"RAM at 0x%08x is seen at 0x%08x\n", HIGH_RAM, HIGH_VA);
+  }
+  At = RamDiskAddress (Li);
+  if (At != 0 || IsSurfaceRt ()) {
+    EFI_STATUS Rs = At != 0 ? UseRamDisk (At) : LoadRamDisk (Li->DeviceHandle);
+    if (EFI_ERROR (Rs)) { Print (L"RAM disk: %r\n", Rs); if (IsSurfaceRt ()) { gBS->Stall (10000000); return Rs; } }
+  }
 
   NT_LPB *B = AllocateZeroPool (sizeof *B);
   B->Magic = LPB_MAGIC;
@@ -964,9 +935,6 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
       VOID *Rsdp = NULL;
       if (EFI_ERROR (EfiGetSystemConfigurationTable (&gEfiAcpi20TableGuid, &Rsdp))) EfiGetSystemConfigurationTable (&gEfiAcpi10TableGuid, &Rsdp);
       if (Rsdp == NULL && IsVirt ()) Rsdp = QemuAcpiTables ();
-      if (Rsdp == NULL) Rsdp = BoardAcpiTables ();         /* the firmware has none: ours for this board, if there are any */
-      EFI_FILE_PROTOCOL *F;
-      if (!EFI_ERROR (gRoot->Open (gRoot, &F, L"\\NOACPI", EFI_FILE_MODE_READ, 0))) Rsdp = NULL;
       if (Rsdp != NULL) { X[24] = 0x49504341; X[25] = (UINT32)(UINTN)Rsdp; }
       Print (L"  ACPI: RSDP at 0x%08x\n", X[25]);
     }
