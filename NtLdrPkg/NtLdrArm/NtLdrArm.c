@@ -24,6 +24,7 @@
 #include <Guid/FileInfo.h>
 #include <IndustryStandard/PeImage.h>
 #include "Hive.h"
+#include "Live.h"
 
 /* ---- memory for whatever the kernel gets to see ----
  * The kernel reads the loader block through an identity map of the RAM below LOW_LIMIT; above it are the user addresses of the
@@ -173,6 +174,7 @@ STATIC VOID BuildArcDisks (LE *Head)
     UINTN i = k2 % N; EFI_BLOCK_IO_PROTOCOL *Bio;
     if (EFI_ERROR (gBS->HandleProtocol (H[i], &gEfiBlockIoProtocolGuid, (VOID **)&Bio))) continue;
     if (Bio->Media->LogicalPartition || !Bio->Media->MediaPresent || (Bio->Media->RemovableMedia != 0) != (k2 >= N)) continue;
+    if (gLiveDisk && H[i] != gLiveDisk) continue;             /* the only disk the live system knows */
     UINT32 Sector[128];
     if (EFI_ERROR (Bio->ReadBlocks (Bio, Bio->Media->MediaId, 0, 512, Sector))) continue;
     UINT32 Sum = 0; for (UINTN k = 0; k < 128; k++) Sum += Sector[k];
@@ -565,7 +567,7 @@ STATIC VOID SetMemoryTypes (VOID)
 }
 
 /* The switch itself runs from a low page: the loader's own code and stack may lie anywhere */
-__asm__ (".pushsection .text.switch,\"ax\"\n .arm\n .balign 4\n SwitchCode:\n"      /* r0 TTBR0, r1 entry, r2 loader block, r3 stack */
+__asm__ (".pushsection .text.switch,\"ax\"\n .arm\n .balign 4\n .globl SwitchCode, SwitchEnd\n SwitchCode:\n"      /* r0 TTBR0, r1 entry, r2 loader block, r3 stack */
   " dsb\n mcr p15,0,r0,c2,c0,0\n mov r12,#0\n mcr p15,0,r12,c2,c0,2\n mov r0,#1\n mcr p15,0,r0,c3,c0,0\n mcr p15,0,r12,c13,c0,1\n isb\n"
   " mcr p15,0,r12,c8,c7,0\n mcr p15,0,r12,c7,c5,0\n mcr p15,0,r12,c7,c5,6\n dsb\n isb\n mov sp,r3\n mov r0,r2\n mov lr,#0\n bx r1\n"
   "SwitchEnd:\n .popsection\n");
@@ -632,6 +634,7 @@ STATIC VOID SelectNtVolume (CONST CHAR8 *NtPath)
   if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &N, &H))) return;
   for (UINTN i = 0; i < N; i++) {
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs; EFI_FILE_PROTOCOL *Root, *F;
+    if (gLiveDisk && !IsLiveHandle (H[i])) continue;
     if (EFI_ERROR (gBS->HandleProtocol (H[i], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) || EFI_ERROR (Fs->OpenVolume (Fs, &Root))) continue;
     if (!EFI_ERROR (Root->Open (Root, &F, Probe, EFI_FILE_MODE_READ, 0))) {
       F->Close (F); gRoot = Root; Print (L"  NT system volume: file system handle %u of %u\n", i, N); FreePool (H); return;
@@ -702,6 +705,8 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
   B->Magic = LPB_MAGIC;
   LeInit (&B->LoadOrderListHead); LeInit (&B->BootDriverListHead);
 
+  STATIC LIVE_RAM Live; BOOLEAN IsLive = LiveLoad (gRoot, &Live);        /* before the disks: it is one */
+
   Print (L"disks:\n");
   LE *Disks = AllocateZeroPool (sizeof (LE)); BuildArcDisks (Disks); B->ArcDiskInformation = Disks;
 
@@ -709,7 +714,7 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
   NT_BOOTVID_EXT *Ext = AllocateZeroPool (sizeof *Ext); InitBootVideo (Ext); gBootVid = Ext;
   {
     /* real LOADER_PARAMETER_EXTENSION (arc.h), 32-bit ARM layout: Size, Profile(16), Major, Minor, ..., FirmwareDescriptorListHead */
-    UINT32 *X = AllocateZeroPool (128);
+    UINT32 *X = AllocateZeroPool (256);
     X[0] = 72; X[5] = 5; X[6] = 2;
     X[19] = 0x46504F47; X[20] = Ext->FbBase; X[21] = Ext->Width; X[22] = Ext->Height; X[23] = Ext->Stride;   /* 'GOPF': UEFI GOP framebuffer for uefifb.sys */
     {
@@ -735,6 +740,7 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
         X[26] = 0x454D4954; X[27] = ((Days * 24 + T.Hour) * 60 + T.Minute) * 60 + T.Second;
       }
     }
+    if (IsLive) { LIVE_RAM *R = AllocateZeroPool (sizeof *R); CopyMem (R, &Live, sizeof *R); X[30] = 0x4B445352; X[31] = (UINT32)(UINTN)R; }   /* 'RSDK': for virtdisk.sys */
     ((LE *)&X[16])->Flink = (LE *)&X[16]; ((LE *)&X[16])->Blink = (LE *)&X[16];
     B->Extension = X;
   }
