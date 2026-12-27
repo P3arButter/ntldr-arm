@@ -21,11 +21,13 @@
 #include <IndustryStandard/SmBios.h>
 #include <IndustryStandard/Acpi60.h>
 #include <Library/IoLib.h>
+#include <Library/DevicePathLib.h>
 #include <Protocol/GraphicsOutput.h>
 #include <Guid/FileInfo.h>
 #include <IndustryStandard/PeImage.h>
 #include "Hive.h"
 #include "Live.h"
+#include "Ntfs.h"
 
 /* ---- memory for whatever the kernel gets to see ----
  * The kernel reads the loader block through an identity map of the RAM below LOW_LIMIT; above it are the user addresses of the
@@ -133,6 +135,7 @@ STATIC VOID *SmbiosHeader (VOID)
 /* ---- the board: manufacturer and product of SMBIOS, written like a device tree's "compatible": "Microsoft", "Surface RT" are "microsoft,surface-rt" ---- */
 STATIC CHAR8 gBoard[256] = "";                       /* none: the firmware does not say */
 STATIC UINTN gBoardSize = 0;
+STATIC BOOLEAN gNtfsBoot;                              /* Windows is on an NTFS volume */
 STATIC CONST CHAR8 *SmbiosString (CONST SMBIOS_STRUCTURE *T, UINT8 Number)
 {
   CONST CHAR8 *S = (CONST CHAR8 *)T + T->Length;
@@ -213,6 +216,8 @@ STATIC VOID *QemuAcpiTables (VOID)
   return Rsdp;
 }
 
+#define ARC_DISKS 16
+STATIC EFI_HANDLE gArcDisk[ARC_DISKS];                        /* by rdisk() number */
 STATIC VOID BuildArcDisks (LE *Head)
 {
   EFI_HANDLE *H; UINTN N = 0, Idx = 0;
@@ -234,7 +239,7 @@ STATIC VOID BuildArcDisks (LE *Head)
     if (!EFI_ERROR (Bio->ReadBlocks (Bio, Bio->Media->MediaId, 1, 512, Sector)) && CompareMem (Sector, "EFI PART", 8) == 0) {
       D->IsGpt = 1; CopyMem (D->GptSignature, (UINT8 *)Sector + 56, 16);
     }
-    LeInsertTail (Head, &D->ListEntry);
+    LeInsertTail (Head, &D->ListEntry); if (Idx < ARC_DISKS) gArcDisk[Idx] = H[i];
     Print (L"  rdisk(%u): %lu blocks x %u  %s mbr-sig=0x%08x%s\n", Idx, Bio->Media->LastBlock + 1,
            Bio->Media->BlockSize, D->IsGpt ? L"GPT" : L"MBR", D->Signature, Bio->Media->RemovableMedia ? L" (removable)" : L"");
     Idx++;
@@ -507,8 +512,8 @@ STATIC UINTN HiveBootDrivers (VOID *Buf, UINTN Size, BOOT_SVC *Out, UINTN Max)
     BOOT_SVC *S = &Out[n]; SetMem (S, sizeof *S, 0);
     HiveKeyName (&H, Subs[i], S->Name, sizeof S->Name);
     if (!HiveGetDword (&H, Subs[i], "Start", &Start)) continue;
-    /* the boot volume is FAT in this bring-up, so Fastfat is forced into the boot-start set */
-    if (Start != 0 && AsciiStriCmp (S->Name, "Fastfat") != 0) continue;
+    /* the file systems of the boot volume and of the ESP are needed from the start, whatever the hive says */
+    if (Start != 0 && AsciiStriCmp (S->Name, "Fastfat") != 0 && !(gNtfsBoot && AsciiStriCmp (S->Name, "Ntfs") == 0)) continue;
     if (!HiveGetString (&H, Subs[i], "ImagePath", S->Image, sizeof S->Image) || S->Image[0] == 0)
       AsciiSPrint (S->Image, sizeof S->Image, "System32\\Drivers\\%a.sys", S->Name);
     CHAR8 Grp[64] = ""; HiveGetString (&H, Subs[i], "Group", Grp, sizeof Grp);
@@ -800,19 +805,49 @@ STATIC EFI_STATUS BuildMemory (LE *Head, NT_MDL *Pool, UINTN PoolMax, UINTN *Map
 
 STATIC CHAR8 *Dup (CONST CHAR8 *S) { UINTN L = AsciiStrLen (S) + 1; CHAR8 *R = LowPool (L); CopyMem (R, S, L); return R; }
 
-/* The ESP only carries the EFI boot files and BOOT.INI; the NT system volume is a separate partition.  Find the
- * file system that holds <NtPath>\SYSTEM32\NTOSKRNL.EXE and make it the root for everything that follows. */
-STATIC VOID SelectNtVolume (CONST CHAR8 *NtPath)
+/* the number behind Key in an ARC name: "partition(" of multi(0)disk(0)rdisk(0)partition(2) */
+STATIC UINTN ArcNumber (CONST CHAR8 *Dev, CONST CHAR8 *Key) { CONST CHAR8 *P = AsciiStrStr (Dev, Key); return P ? AsciiStrDecimalToUintn (P + AsciiStrLen (Key)) : 0; }
+
+/* is it partition Number of Disk? Its device path is that of the disk and one node more */
+STATIC BOOLEAN IsPartition (EFI_HANDLE Volume, EFI_HANDLE Disk, UINTN Number)
 {
-  CHAR16 Probe[160]; EFI_HANDLE *H; UINTN N = 0;
+  EFI_DEVICE_PATH_PROTOCOL *P, *D; UINTN Size;
+  if (Disk == NULL || EFI_ERROR (gBS->HandleProtocol (Volume, &gEfiDevicePathProtocolGuid, (VOID **)&P)) || EFI_ERROR (gBS->HandleProtocol (Disk, &gEfiDevicePathProtocolGuid, (VOID **)&D))) return FALSE;
+  for (Size = 0; !IsDevicePathEnd ((UINT8 *)D + Size); ) Size += DevicePathNodeLength ((UINT8 *)D + Size);
+  if (GetDevicePathSize (P) <= Size + END_DEVICE_PATH_LENGTH || CompareMem (P, D, Size) != 0) return FALSE;
+  P = (VOID *)((UINT8 *)P + Size);
+  return DevicePathType (P) == MEDIA_DEVICE_PATH && DevicePathSubType (P) == MEDIA_HARDDRIVE_DP && ReadUnaligned32 (&((HARDDRIVE_DEVICE_PATH *)P)->PartitionNumber) == Number;
+}
+
+/* This system's kernel, not that of a Windows RT beside it: those are for Windows 6.2 and later */
+STATIC BOOLEAN IsOurKernel (EFI_FILE_PROTOCOL *F)
+{
+  UINT32 Head[256]; UINTN Size = sizeof Head; UINT32 Pe;
+  if (EFI_ERROR (F->Read (F, &Size, Head)) || Size != sizeof Head) return FALSE;
+  Pe = Head[15];
+  if (Pe > sizeof Head - 96 || (Pe & 3) != 0 || Head[Pe / 4] != 0x4550) return FALSE;
+  Pe = Head[(Pe + 24 + 48) / 4];                               /* subsystem version */
+  return ((Pe & 0xFFFF) << 16 | Pe >> 16) < 0x00060002;
+}
+
+/* The ESP only carries the EFI boot files and BOOT.INI; the NT system volume is a separate partition: the one BOOT.INI names, or else the first
+ * file system that holds <NtPath>\SYSTEM32\NTOSKRNL.EXE. It becomes the root for everything that follows. */
+STATIC VOID SelectNtVolume (CONST CHAR8 *Dev, CONST CHAR8 *NtPath)
+{
+  CHAR16 Probe[160]; EFI_HANDLE *H; UINTN N = 0, Rdisk = ArcNumber (Dev, "rdisk("), Number = ArcNumber (Dev, "partition(");
   UnicodeSPrint (Probe, sizeof Probe, L"%a\\SYSTEM32\\NTOSKRNL.EXE", NtPath);
   if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &N, &H))) return;
-  for (UINTN i = 0; i < N; i++) {
-    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs; EFI_FILE_PROTOCOL *Root, *F;
+  for (UINTN k = 0; k < 2 * N; k++) {
+    UINTN i = k % N; EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs; EFI_FILE_PROTOCOL *Root, *F; BOOLEAN Ours;
     if (gLiveDisk && !IsLiveHandle (H[i])) continue;
+    if (k < N && !IsPartition (H[i], Rdisk < ARC_DISKS ? gArcDisk[Rdisk] : NULL, Number)) continue;
     if (EFI_ERROR (gBS->HandleProtocol (H[i], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) || EFI_ERROR (Fs->OpenVolume (Fs, &Root))) continue;
     if (!EFI_ERROR (Root->Open (Root, &F, Probe, EFI_FILE_MODE_READ, 0))) {
-      F->Close (F); gRoot = Root; Print (L"  NT system volume: file system handle %u of %u\n", i, N); FreePool (H); return;
+      Ours = IsOurKernel (F); F->Close (F);
+      if (Ours) {
+        gRoot = Root; gNtfsBoot = NtfsIs (Fs);
+        Print (L"  NT system volume: file system handle %u of %u%s%s\n", i, N, k < N ? L", as in BOOT.INI" : L"", gNtfsBoot ? L", NTFS" : L""); FreePool (H); return;
+      }
     }
     Root->Close (Root);
   }
@@ -893,6 +928,7 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
   LeInit (&B->LoadOrderListHead); LeInit (&B->BootDriverListHead);
 
   STATIC LIVE_RAM Live; BOOLEAN IsLive = LiveLoad (gRoot, &Live);        /* before the disks: it is one */
+  NtfsMountAll ();
 
   Print (L"disks:\n");
   LE *Disks = AllocateZeroPool (sizeof (LE)); if (At != 0) AddRamDisk (Disks); else BuildArcDisks (Disks); B->ArcDiskInformation = Disks;
@@ -939,7 +975,7 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
   CHAR8 *Dev, *NtPath, *Opts, *Title;
   ParseBootIni (&Dev, &NtPath, &Opts, &Title);
   Print (L"  \"%a\"  device=%a  path=%a  options=%a\n", Title, Dev, NtPath, Opts);
-  SelectNtVolume (NtPath);
+  SelectNtVolume (Dev, NtPath);
   CHAR16 Sys32[128]; UnicodeSPrint (Sys32, sizeof Sys32, L"%a\\SYSTEM32", NtPath);
   CHAR16 Tmp[192]; EFI_STATUS S; NT_LDR_ENTRY *E; CHAR8 Who[48];
 

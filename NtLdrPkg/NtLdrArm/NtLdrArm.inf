@@ -10,6 +10,7 @@
   NtLdrArm.c
   Hive.c
   Live.c
+  Ntfs.c
   Zstd.c
 
 [Packages]
@@ -21,10 +22,12 @@
   UefiLib
   UefiBootServicesTableLib
   MemoryAllocationLib
+  BaseLib
   BaseMemoryLib
   DebugLib
   PrintLib
   IoLib
+  DevicePathLib
 
 [Protocols]
   gEfiSimpleFileSystemProtocolGuid
