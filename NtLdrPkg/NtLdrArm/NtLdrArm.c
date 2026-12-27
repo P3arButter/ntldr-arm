@@ -266,9 +266,10 @@ STATIC VOID *QemuAcpiTables (VOID)
 
 #define ARC_DISKS 16
 STATIC EFI_HANDLE gArcDisk[ARC_DISKS];                        /* by rdisk() number */
+STATIC NT_ARC_DISK *gArcEntry[ARC_DISKS];
 STATIC VOID BuildArcDisks (LE *Head)
 {
-  EFI_HANDLE *H; UINTN N = 0, Idx = 0;
+  EFI_HANDLE *H; UINTN N = 0, Idx = 0; UINT32 *Sector;
   LeInit (Head);
   if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &N, &H))) return;
   for (UINTN k2 = 0; k2 < 2 * N; k2++) {                       /* built-in disks first: rdisk(0) must not depend on a card in the slot */
@@ -276,18 +277,20 @@ STATIC VOID BuildArcDisks (LE *Head)
     if (EFI_ERROR (gBS->HandleProtocol (H[i], &gEfiBlockIoProtocolGuid, (VOID **)&Bio))) continue;
     if (Bio->Media->LogicalPartition || !Bio->Media->MediaPresent || (Bio->Media->RemovableMedia != 0) != (k2 >= N)) continue;
     if (gLiveDisk && H[i] != gLiveDisk) continue;             /* the only disk the live system knows */
-    UINT32 Sector[128];
-    if (EFI_ERROR (Bio->ReadBlocks (Bio, Bio->Media->MediaId, 0, 512, Sector))) continue;
+    UINTN Pages = EFI_SIZE_TO_PAGES (MAX (512, Bio->Media->BlockSize));   /* the firmware may insist on its IoAlign */
+    if ((Sector = AllocateAlignedPages (Pages, MAX (EFI_PAGE_SIZE, Bio->Media->IoAlign))) == NULL) continue;
+    if (EFI_ERROR (Bio->ReadBlocks (Bio, Bio->Media->MediaId, 0, MAX (512, Bio->Media->BlockSize), Sector))) { FreeAlignedPages (Sector, Pages); continue; }
     UINT32 Sum = 0; for (UINTN k = 0; k < 128; k++) Sum += Sector[k];
     NT_ARC_DISK *D = AllocateZeroPool (sizeof *D);
     CHAR8 *Name = AllocateZeroPool (64);
     AsciiSPrint (Name, 64, "multi(0)disk(0)rdisk(%u)", Idx);
     D->Signature = Sector[110]; D->CheckSum = (UINT32)(0 - Sum); D->ArcName = Name; D->ValidPartitionTable = (((UINT8 *)Sector)[510] == 0x55 && ((UINT8 *)Sector)[511] == 0xAA);
     /* GPT: the kernel finds the boot disk by the disk GUID of the header in block 1 */
-    if (!EFI_ERROR (Bio->ReadBlocks (Bio, Bio->Media->MediaId, 1, 512, Sector)) && CompareMem (Sector, "EFI PART", 8) == 0) {
+    if (!EFI_ERROR (Bio->ReadBlocks (Bio, Bio->Media->MediaId, 1, MAX (512, Bio->Media->BlockSize), Sector)) && CompareMem (Sector, "EFI PART", 8) == 0) {
       D->IsGpt = 1; CopyMem (D->GptSignature, (UINT8 *)Sector + 56, 16);
     }
-    LeInsertTail (Head, &D->ListEntry); if (Idx < ARC_DISKS) gArcDisk[Idx] = H[i];
+    FreeAlignedPages (Sector, Pages);
+    LeInsertTail (Head, &D->ListEntry); if (Idx < ARC_DISKS) { gArcDisk[Idx] = H[i]; gArcEntry[Idx] = D; }
     Print (L"  rdisk(%u): %lu blocks x %u  %s mbr-sig=0x%08x%s\n", Idx, Bio->Media->LastBlock + 1,
            Bio->Media->BlockSize, D->IsGpt ? L"GPT" : L"MBR", D->Signature, Bio->Media->RemovableMedia ? L" (removable)" : L"");
     Idx++;
@@ -878,6 +881,20 @@ STATIC BOOLEAN IsOurKernel (EFI_FILE_PROTOCOL *F)
   return ((Pe & 0xFFFF) << 16 | Pe >> 16) < 0x00060002;
 }
 
+/* Windows is on that partition of another disk than BOOT.INI says: the firmware counts disks which Setup did not see, such as the boot areas of
+   an eMMC. The kernel looks for the disk by the name in BOOT.INI, so it gets that name. */
+STATIC VOID RenameDisk (EFI_HANDLE Volume, UINTN Rdisk, UINTN Number)
+{
+  if (Rdisk >= ARC_DISKS) return;
+  for (UINTN d = 0; d < ARC_DISKS && gArcEntry[d] != NULL; d++) {
+    if (d == Rdisk || !IsPartition (Volume, gArcDisk[d], Number)) continue;
+    if (gArcEntry[Rdisk] != NULL) { CHAR8 *Name = gArcEntry[d]->ArcName; gArcEntry[d]->ArcName = gArcEntry[Rdisk]->ArcName; gArcEntry[Rdisk]->ArcName = Name; }
+    else AsciiSPrint (gArcEntry[d]->ArcName, 64, "multi(0)disk(0)rdisk(%u)", Rdisk);
+    Print (L"  the disk is rdisk(%u) here, not rdisk(%u)\n", d, Rdisk);
+    return;
+  }
+}
+
 /* The ESP only carries the EFI boot files and BOOT.INI; the NT system volume is a separate partition: the one BOOT.INI names, or else the first
  * file system that holds <NtPath>\SYSTEM32\NTOSKRNL.EXE. It becomes the root for everything that follows. */
 STATIC VOID SelectNtVolume (CONST CHAR8 *Dev, CONST CHAR8 *NtPath)
@@ -894,6 +911,7 @@ STATIC VOID SelectNtVolume (CONST CHAR8 *Dev, CONST CHAR8 *NtPath)
       Ours = IsOurKernel (F); F->Close (F);
       if (Ours) {
         gRoot = Root; gNtfsBoot = NtfsIs (Fs);
+        if (k >= N) RenameDisk (H[i], Rdisk, Number);
         Print (L"  NT system volume: file system handle %u of %u%s%s\n", i, N, k < N ? L", as in BOOT.INI" : L"", gNtfsBoot ? L", NTFS" : L""); FreePool (H); return;
       }
     }
