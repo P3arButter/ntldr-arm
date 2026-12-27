@@ -28,3 +28,7 @@
 
 [Components]
   NtLdrPkg/NtLdrArm/NtLdrArm.inf
+
+[BuildOptions]
+  # sections of whole pages: some firmware is particular about it
+  GCC:*_*_*_DLINK_FLAGS = -z common-page-size=0x1000 -z max-page-size=0x1000
