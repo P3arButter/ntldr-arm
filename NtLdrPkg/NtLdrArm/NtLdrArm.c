@@ -99,6 +99,54 @@ typedef struct {
 
 /* ---- file + disk layer (ArcOpen/ArcRead equivalents) ---- */
 STATIC EFI_FILE_PROTOCOL *gRoot;
+
+/* The display that is a screen. The first one a firmware offers may be the console's own, which stands for all of them and has no
+ * frame buffer or device path (Surface RT: what is drawn there is not seen). */
+EFI_GRAPHICS_OUTPUT_PROTOCOL *Screen (VOID)
+{
+  STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL *Best; EFI_GRAPHICS_OUTPUT_PROTOCOL *G; EFI_HANDLE *H; UINTN N; INTN Points, Most = -1; VOID *Any;
+  if (Best != NULL || EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiGraphicsOutputProtocolGuid, NULL, &N, &H))) return Best;
+  for (UINTN i = 0; i < N; i++) {
+    if (EFI_ERROR (gBS->HandleProtocol (H[i], &gEfiGraphicsOutputProtocolGuid, (VOID **)&G)) || G->Mode == NULL || G->Mode->Info == NULL) continue;
+    Points = (G->Mode->FrameBufferBase != 0 && G->Mode->Info->PixelFormat != PixelBltOnly ? 2 : 0) + !EFI_ERROR (gBS->HandleProtocol (H[i], &gEfiDevicePathProtocolGuid, &Any));
+    if (Points > Most) { Most = Points; Best = G; }
+  }
+  FreePool (H);
+  return Best;
+}
+
+/* If there is a file \XPLDR.LOG on the boot volume, all messages go to its end, and to the screen: for machines without a serial console */
+STATIC EFI_FILE_PROTOCOL *gLog;
+STATIC EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL gTee, *gConsole;
+STATIC EFI_STATUS EFIAPI LogString (EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *This, CHAR16 *Text)
+{
+  CHAR8 Line[512]; UINTN n = 0;
+  for (; Text[n] != 0 && n < sizeof Line; n++) Line[n] = (CHAR8)Text[n];
+  gLog->Write (gLog, &n, Line); gLog->Flush (gLog);
+  return gConsole->OutputString (gConsole, Text);
+}
+STATIC BOOLEAN StartLog (VOID)
+{
+  EFI_HANDLE *H; UINTN N; EFI_GRAPHICS_OUTPUT_PROTOCOL *G; VOID *Any;
+  if (EFI_ERROR (gRoot->Open (gRoot, &gLog, L"\\XPLDR.LOG", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0))) return FALSE;
+  gLog->SetPosition (gLog, 0xFFFFFFFFFFFFFFFFull);
+  gConsole = gST->ConOut; gTee = *gConsole; gTee.OutputString = LogString; gST->ConOut = &gTee;
+  Print (L"\n---- start, firmware: %s %x, UEFI %x\n", gST->FirmwareVendor, gST->FirmwareRevision, gST->Hdr.Revision);
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiGraphicsOutputProtocolGuid, NULL, &N, &H))) {
+    for (UINTN i = 0; i < N; i++)
+      if (!EFI_ERROR (gBS->HandleProtocol (H[i], &gEfiGraphicsOutputProtocolGuid, (VOID **)&G)) && G->Mode != NULL && G->Mode->Info != NULL)
+        Print (L"display %u: %ux%u line %u format %u at 0x%lx%s%s\n", (UINT32)i, G->Mode->Info->HorizontalResolution, G->Mode->Info->VerticalResolution, G->Mode->Info->PixelsPerScanLine,
+               G->Mode->Info->PixelFormat, G->Mode->FrameBufferBase, EFI_ERROR (gBS->HandleProtocol (H[i], &gEfiDevicePathProtocolGuid, &Any)) ? L"" : L", device", G == Screen () ? L", used" : L"");
+    FreePool (H);
+  }
+  {
+    UINT32 Midr, Sctlr, Ttbcr, Ttbr, Dacr, Cpsr;
+    __asm__ volatile ("mrc p15,0,%0,c0,c0,0\n mrc p15,0,%1,c1,c0,0\n mrc p15,0,%2,c2,c0,2\n mrc p15,0,%3,c2,c0,0\n mrc p15,0,%4,c3,c0,0\n mrs %5,cpsr"
+                      : "=r"(Midr), "=r"(Sctlr), "=r"(Ttbcr), "=r"(Ttbr), "=r"(Dacr), "=r"(Cpsr));
+    Print (L"processor %08x, SCTLR %08x TTBCR %08x TTBR %08x DACR %08x CPSR %08x\n", Midr, Sctlr, Ttbcr, Ttbr, Dacr, Cpsr);
+  }
+  return TRUE;
+}
 volatile UINT32 gWaitForDebugger = 1;   /* cleared by the debugger */
 
 STATIC EFI_STATUS ReadFile (CHAR16 *Path, VOID **Buf, UINTN *Size)
@@ -301,7 +349,7 @@ STATIC VOID InitBootVideo (NT_BOOTVID_EXT *E)
 {
   EFI_GRAPHICS_OUTPUT_PROTOCOL *G;
   SetMem (E, sizeof *E, 0);
-  if (EFI_ERROR (gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&G))) { Print (L"  no GOP\n"); return; }
+  if ((G = Screen ()) == NULL) { Print (L"  no GOP\n"); return; }
   E->FbBase = (UINT32)G->Mode->FrameBufferBase;
   E->Width = G->Mode->Info->HorizontalResolution; E->Height = G->Mode->Info->VerticalResolution;
   E->Stride = G->Mode->Info->PixelsPerScanLine * 4;
@@ -762,7 +810,7 @@ STATIC UINT32 gFbPage, gFbEnd;
 STATIC VOID FindFrameBuffer (VOID)
 {
   EFI_GRAPHICS_OUTPUT_PROTOCOL *G;
-  if (EFI_ERROR (gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&G)) || G->Mode->FrameBufferBase == 0) return;
+  if ((G = Screen ()) == NULL || G->Mode->FrameBufferBase == 0) return;
   UINT32 Size = G->Mode->Info->PixelsPerScanLine * 4 * G->Mode->Info->VerticalResolution;
   if (G->Mode->FrameBufferSize > Size) Size = (UINT32)G->Mode->FrameBufferSize;
   gFbPage = (UINT32)(G->Mode->FrameBufferBase >> 12); gFbEnd = (UINT32)((G->Mode->FrameBufferBase + Size + 0xFFF) >> 12);
@@ -860,7 +908,7 @@ STATIC VOID SelectNtVolume (CONST CHAR8 *Dev, CONST CHAR8 *NtPath)
 STATIC VOID FullScreenMode (VOID)
 {
   EFI_GRAPHICS_OUTPUT_PROTOCOL *G; EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *Info; UINTN Size;
-  if (EFI_ERROR (gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&G))) return;
+  if ((G = Screen ()) == NULL) return;
   UINT32 Line = G->Mode->Info->PixelsPerScanLine;
   if (G->Mode->Info->HorizontalResolution >= Line) return;
   for (UINT32 m = 0; m < G->Mode->MaxMode; m++) {
@@ -875,7 +923,7 @@ STATIC VOID QuietDisplay (VOID)
 {
   EFI_GRAPHICS_OUTPUT_PROTOCOL *G; EFI_GRAPHICS_OUTPUT_BLT_PIXEL Black = { 0, 0, 0, 0 };
   EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *Out; EFI_HANDLE *H; UINTN N, i;
-  if (EFI_ERROR (gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&G))) return;
+  if ((G = Screen ()) == NULL) return;
   if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleTextOutProtocolGuid, NULL, &N, &H))) return;
   for (i = 0; i < N; i++) {                                /* a text console that is not drawn on a framebuffer = the UART terminal */
     VOID *Any;
@@ -893,12 +941,11 @@ STATIC VOID QuietDisplay (VOID)
 EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
 {
   EFI_LOADED_IMAGE_PROTOCOL *Li; EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs; VOID *Buf; UINTN Size; NT_LDR_ENTRY *K;
-  FullScreenMode ();
-  QuietDisplay ();
-  Print (L"NTLDR-ARM (UEFI) - OS loader for ARM32\n");
   if (EFI_ERROR (gBS->HandleProtocol (Image, &gEfiLoadedImageProtocolGuid, (VOID **)&Li)) ||
       EFI_ERROR (gBS->HandleProtocol (Li->DeviceHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) ||
       EFI_ERROR (Fs->OpenVolume (Fs, &gRoot))) { Print (L"cannot open boot volume\n"); return EFI_LOAD_ERROR; }
+  if (!StartLog ()) { FullScreenMode (); QuietDisplay (); }
+  Print (L"NTLDR-ARM (UEFI) - OS loader for ARM32\n");
 
   /* Boot debugger hook: if \\DEBUG exists on the boot volume, print our load address and wait
    * until a debugger (QEMU gdbstub: "set var gWaitForDebugger=0") releases us.  gdb loads symbols with
@@ -1074,6 +1121,7 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
   Print (L"page tables: L1 @0x%08x, %u image mappings\n", (UINT32)(UINTN)gL1, (UINT32)gMapCount);
   Print (L"handoff: ExitBootServices, jumping to kernel (entry 0x%08x, LoaderBlock 0x%08x)...\n", K->EntryPoint, (UINT32)(UINTN)B);
   FindFrameBuffer ();
+  if (gLog != NULL) { gLog->Close (gLog); gST->ConOut = gConsole; }
   UINTN PoolMax = 256, Key;
   NT_MDL *Pool = AllocateZeroPool (PoolMax * sizeof (NT_MDL));
   S = BuildMemory (&B->MemoryDescriptorListHead, Pool, PoolMax, &Key);

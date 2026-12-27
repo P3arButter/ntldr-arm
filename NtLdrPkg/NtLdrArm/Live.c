@@ -95,7 +95,7 @@ BOOLEAN IsLiveHandle (EFI_HANDLE H)
 STATIC VOID Bar (UINT32 Done, UINT32 All)
 {
   EFI_GRAPHICS_OUTPUT_PROTOCOL *G; EFI_GRAPHICS_OUTPUT_BLT_PIXEL White = { 255, 255, 255, 0 }, Grey = { 64, 64, 64, 0 };
-  if (EFI_ERROR (gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&G))) return;
+  if ((G = Screen ()) == NULL) return;
   UINTN W = G->Mode->Info->HorizontalResolution, Y = G->Mode->Info->VerticalResolution * 15 / 16, X = W / 4, L = (UINTN)((UINT64)(W / 2) * Done / All);
   if (L) G->Blt (G, &White, EfiBltVideoFill, 0, 0, X, Y, L, 8, 0);
   if (L < W / 2) G->Blt (G, &Grey, EfiBltVideoFill, 0, 0, X + L, Y, W / 2 - L, 8, 0);

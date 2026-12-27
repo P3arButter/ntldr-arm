@@ -4,3 +4,5 @@ typedef struct { UINT32 Sectors, Pieces; struct { UINT32 Base, Sectors; } Piece[
 BOOLEAN LiveLoad (EFI_FILE_PROTOCOL *Root, LIVE_RAM *Ram);
 extern EFI_HANDLE gLiveDisk;                                                                                /* NULL: not started from one */
 BOOLEAN IsLiveHandle (EFI_HANDLE H);                                                                          /* the disk or one of its partitions */
+/* The display (NtLdrArm.c) */
+EFI_GRAPHICS_OUTPUT_PROTOCOL *Screen (VOID);
