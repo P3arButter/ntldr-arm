@@ -9,6 +9,8 @@
 [Sources]
   NtLdrArm.c
   Hive.c
+  Live.c
+  Zstd.c
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -23,7 +25,6 @@
   DebugLib
   PrintLib
   IoLib
-  DevicePathLib
 
 [Protocols]
   gEfiSimpleFileSystemProtocolGuid
