@@ -28,6 +28,7 @@
 
 [Components]
   NtLdrPkg/NtLdrArm/NtLdrArm.inf
+  NtLdrPkg/XpLoad/XpLoad.inf
 
 [BuildOptions]
   # sections of whole pages: some firmware is particular about it

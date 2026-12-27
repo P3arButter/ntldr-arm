@@ -1,0 +1,23 @@
+# Starts NTLDR.EFI from the Windows boot menu. build.sh makes a Windows boot application of it (tools/bootapp.py)
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = XpLoad
+  FILE_GUID      = 5d0c7b52-6a3e-4f0b-9b1c-2f6f1d8e7a90
+  MODULE_TYPE    = UEFI_APPLICATION
+  VERSION_STRING = 0.1
+
+[Sources]
+  XpLoad.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DevicePathLib
+  UefiBootServicesTableLib
+
+[Protocols]
+  gEfiSimpleFileSystemProtocolGuid
+  gEfiBlockIoProtocolGuid
