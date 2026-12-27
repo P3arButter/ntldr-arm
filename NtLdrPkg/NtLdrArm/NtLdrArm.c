@@ -267,6 +267,21 @@ STATIC VOID *QemuAcpiTables (VOID)
 #define ARC_DISKS 16
 STATIC EFI_HANDLE gArcDisk[ARC_DISKS];                        /* by rdisk() number */
 STATIC NT_ARC_DISK *gArcEntry[ARC_DISKS];
+/* Started from a stick, the firmware may have left the built-in disks alone, and Windows may be on one of them */
+STATIC VOID WakeDisks (VOID)
+{
+  EFI_HANDLE *H; UINTN N = 0; EFI_BLOCK_IO_PROTOCOL *Bio;
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &N, &H))) {
+    for (UINTN i = 0; i < N; i++)
+      if (!EFI_ERROR (gBS->HandleProtocol (H[i], &gEfiBlockIoProtocolGuid, (VOID **)&Bio)) && Bio->Media->MediaPresent && !Bio->Media->LogicalPartition && !Bio->Media->RemovableMedia) { FreePool (H); return; }
+    FreePool (H);
+  }
+  Print (L"no built-in disk yet, connecting all devices\n");
+  if (EFI_ERROR (gBS->LocateHandleBuffer (AllHandles, NULL, NULL, &N, &H))) return;
+  for (UINTN i = 0; i < N; i++) gBS->ConnectController (H[i], NULL, NULL, TRUE);
+  FreePool (H);
+}
+
 STATIC VOID BuildArcDisks (LE *Head)
 {
   EFI_HANDLE *H; UINTN N = 0, Idx = 0; UINT32 *Sector;
@@ -870,6 +885,16 @@ STATIC BOOLEAN IsPartition (EFI_HANDLE Volume, EFI_HANDLE Disk, UINTN Number)
   return DevicePathType (P) == MEDIA_DEVICE_PATH && DevicePathSubType (P) == MEDIA_HARDDRIVE_DP && ReadUnaligned32 (&((HARDDRIVE_DEVICE_PATH *)P)->PartitionNumber) == Number;
 }
 
+/* the number of the partition a volume is on, 0: none */
+STATIC UINTN PartitionOf (EFI_HANDLE Volume)
+{
+  EFI_DEVICE_PATH_PROTOCOL *P; UINTN Number = 0;
+  if (EFI_ERROR (gBS->HandleProtocol (Volume, &gEfiDevicePathProtocolGuid, (VOID **)&P))) return 0;
+  for (; !IsDevicePathEnd (P); P = NextDevicePathNode (P))
+    if (DevicePathType (P) == MEDIA_DEVICE_PATH && DevicePathSubType (P) == MEDIA_HARDDRIVE_DP) Number = ReadUnaligned32 (&((HARDDRIVE_DEVICE_PATH *)P)->PartitionNumber);
+  return Number;
+}
+
 /* This system's kernel, not that of a Windows RT beside it: those are for Windows 6.2 and later */
 STATIC BOOLEAN IsOurKernel (EFI_FILE_PROTOCOL *F)
 {
@@ -897,9 +922,9 @@ STATIC VOID RenameDisk (EFI_HANDLE Volume, UINTN Rdisk, UINTN Number)
 
 /* The ESP only carries the EFI boot files and BOOT.INI; the NT system volume is a separate partition: the one BOOT.INI names, or else the first
  * file system that holds <NtPath>\SYSTEM32\NTOSKRNL.EXE. It becomes the root for everything that follows. */
-STATIC VOID SelectNtVolume (CONST CHAR8 *Dev, CONST CHAR8 *NtPath)
+STATIC VOID SelectNtVolume (CHAR8 **Name, CONST CHAR8 *NtPath)
 {
-  CHAR16 Probe[160]; EFI_HANDLE *H; UINTN N = 0, Rdisk = ArcNumber (Dev, "rdisk("), Number = ArcNumber (Dev, "partition(");
+  CONST CHAR8 *Dev = *Name; CHAR16 Probe[160]; EFI_HANDLE *H; UINTN N = 0, Rdisk = ArcNumber (Dev, "rdisk("), Number = ArcNumber (Dev, "partition(");
   UnicodeSPrint (Probe, sizeof Probe, L"%a\\SYSTEM32\\NTOSKRNL.EXE", NtPath);
   if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &N, &H))) return;
   for (UINTN k = 0; k < 2 * N; k++) {
@@ -911,7 +936,14 @@ STATIC VOID SelectNtVolume (CONST CHAR8 *Dev, CONST CHAR8 *NtPath)
       Ours = IsOurKernel (F); F->Close (F);
       if (Ours) {
         gRoot = Root; gNtfsBoot = NtfsIs (Fs);
-        if (k >= N) RenameDisk (H[i], Rdisk, Number);
+        if (k >= N) {
+          UINTN Real = PartitionOf (H[i]);
+          if (Real != 0 && Real != Number) {                   /* also another partition: a stick that starts what is installed */
+            Number = Real; *Name = AllocateZeroPool (64); AsciiSPrint (*Name, 64, "multi(0)disk(0)rdisk(%u)partition(%u)", Rdisk, Number);
+            Print (L"  Windows is on partition %u\n", Number);
+          }
+          RenameDisk (H[i], Rdisk, Number);
+        }
         Print (L"  NT system volume: file system handle %u of %u%s%s\n", i, N, k < N ? L", as in BOOT.INI" : L"", gNtfsBoot ? L", NTFS" : L""); FreePool (H); return;
       }
     }
@@ -993,6 +1025,7 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
   LeInit (&B->LoadOrderListHead); LeInit (&B->BootDriverListHead);
 
   STATIC LIVE_RAM Live; BOOLEAN IsLive = LiveLoad (gRoot, &Live);        /* before the disks: it is one */
+  if (!IsLive && At == 0) WakeDisks ();
   NtfsMountAll ();
 
   Print (L"disks:\n");
@@ -1040,7 +1073,7 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
   CHAR8 *Dev, *NtPath, *Opts, *Title;
   ParseBootIni (&Dev, &NtPath, &Opts, &Title);
   Print (L"  \"%a\"  device=%a  path=%a  options=%a\n", Title, Dev, NtPath, Opts);
-  SelectNtVolume (Dev, NtPath);
+  SelectNtVolume (&Dev, NtPath);
   CHAR16 Sys32[128]; UnicodeSPrint (Sys32, sizeof Sys32, L"%a\\SYSTEM32", NtPath);
   CHAR16 Tmp[192]; EFI_STATUS S; NT_LDR_ENTRY *E; CHAR8 Who[48];
 
